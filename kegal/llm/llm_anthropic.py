@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -213,7 +214,7 @@ class LlmAnthropic(LlmModel):
 
         return messages
 
-    def _get_aws_response(self, body):
+    def _get_aws_response(self, body, _retry: bool = True):
         try:
             body["anthropic_version"] = self.anthropic_version
             model_response = self.client.invoke_model(body=json.dumps(body), modelId=self.model)
@@ -243,9 +244,25 @@ class LlmAnthropic(LlmModel):
                         else:
                             llm_response.tools.append(function_call)
 
+            # Fallback (tool_choice=auto): the model may answer with JSON in plain text
+            if not _retry and llm_response.json_output is None and llm_response.messages:
+                text = re.sub(r"^```(?:json)?|```$", "", "".join(llm_response.messages).strip(), flags=re.M)
+                try:
+                    llm_response.json_output = json.loads(text[text.find("{"):text.rfind("}") + 1])
+                except ValueError:
+                    pass  # shortcut: no JSON found, caller sees json_output=None; add a hard error if needed
+
             return llm_response
 
         except Exception as e:
+            # Nuovi modelli rifiutano tool_choice forzato ("tool"/"any"): ritenta con "auto"
+            if _retry and body.get("tool_choice", {}).get("type") in ("tool", "any") \
+                    and "tool_choice" in str(e):
+                logger.warning(f"'{self.model}' rejected forced tool_choice, retrying with auto: {e}")
+                body = {**body, "tool_choice": {"type": "auto"},
+                        "system": (body.get("system") or "") +
+                                  f"\nProvide the final answer by calling the '{DEFAULT_JSON_OUTPUT_NAME}' tool."}
+                return self._get_aws_response(body, _retry=False)
             logger.error(f"Can't invoke '{self.model}' endpoint: {e}")
             raise RuntimeError(f"Can't invoke '{self.model}' endpoint: {e}") from e
 

@@ -4,6 +4,7 @@ All notable changes to KeGAL are documented here.
 
 ## Table of Contents
 
+- [[0.1.4.11] - 2026-12-04](#01411---2026-12-04)
 - [[0.1.4.10] - 2026-11-24](#01410---2026-11-24)
 - [[0.1.4.8] - 2026-09-22](#0148---2026-09-22)
 - [[0.1.4.7] - 2026-09-03](#0147---2026-09-03)
@@ -23,6 +24,22 @@ All notable changes to KeGAL are documented here.
 - [[0.1.2.3] - 2026-03-16](#0123---2026-03-16)
 - [[0.1.2.2] - 2025](#0122---2025)
 - [[0.1.2.1] - 2025](#0121---2025)
+
+---
+
+## [0.1.4.11] - 2026-12-04
+
+### Added
+
+- **`bedrock`: fallback when the structured-output schema is rejected** (`kegal/llm/llm_bedrock.py`).
+  If Converse answers `ValidationException` for `outputConfig` (schema too complex, more than
+  24 optional parameters, or a model without `outputConfig`), the call is retried once without
+  `outputConfig`: the JSON Schema goes into the system prompt and the JSON is extracted from
+  the text (code fences tolerated). The fallback JSON is not validated against the schema.
+- **`anthropic_aws`: fallback when `tool_choice` is not supported** (`kegal/llm/llm_anthropic.py`).
+  Newer models reject a forced `tool_choice` (`type "tool"` / `"any"`). The call is retried once
+  with `tool_choice: auto`; the JSON comes from the `json_output` tool call or, failing that,
+  from the text. If neither is found `json_output` stays `None`.
 
 ---
 

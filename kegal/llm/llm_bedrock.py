@@ -1,5 +1,7 @@
 import base64
 import json
+import logging
+import re
 from typing import Any
 
 from .llm_model import (LlmModel,
@@ -247,10 +249,42 @@ class LlmBedrock(LlmModel):
 
         return messages
 
+    # ValidationException messages that mean "Bedrock cannot compile this schema / model has no outputConfig".
+    _SCHEMA_REJECTED = re.compile(r"outputConfig|schema|optional|too complex|grammar", re.I)
+
+    @staticmethod
+    def _extract_json(text: str):
+        """Parse JSON from free text: tolerates code fences and surrounding prose."""
+        text = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
+        start, end = text.find("{"), text.rfind("}")
+        return json.loads(text[start:end + 1])
+
+    def _fallback_body(self, body: dict) -> dict:
+        """Same request without outputConfig: the schema goes into the system prompt instead."""
+        schema = body["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"]
+        instruction = {"text": "Respond ONLY with a JSON object valid against this JSON Schema, "
+                               "no other text:\n" + schema}
+        fb = {k: v for k, v in body.items() if k != "outputConfig"}
+        fb["system"] = [*body.get("system", []), instruction]
+        return fb
+
     def _get_response(self, body) -> LLmResponse:
         from botocore.exceptions import ClientError
+        fallback = False
         try:
-            response_body = self.client.converse(**body)
+            try:
+                response_body = self.client.converse(**body)
+            except ClientError as e:
+                err = e.response.get("Error", {})
+                if "outputConfig" not in body or err.get("Code") != "ValidationException" \
+                        or not self._SCHEMA_REJECTED.search(err.get("Message", "")):
+                    raise
+                # shortcut: no schema validation of the fallback JSON, add it if models drift
+                logging.warning("'%s' rejected structured output (%s): retrying with schema in prompt",
+                                self.model, err.get("Message"))
+                body = self._fallback_body(body)
+                fallback = True
+                response_body = self.client.converse(**body)
 
             llm_response = LLmResponse()
             llm_response.input_size = response_body["usage"]["inputTokens"]
@@ -260,7 +294,7 @@ class LlmBedrock(LlmModel):
             stop_reason = response_body.get("stopReason")
 
             # Native structured output: the JSON arrives as a plain text block.
-            if "outputConfig" in body:
+            if "outputConfig" in body or fallback:
                 text = "".join(
                     part["text"] for part in response_contents if "text" in part
                 ).strip()
@@ -270,7 +304,7 @@ class LlmBedrock(LlmModel):
                         f"(stopReason={stop_reason}): {text[:500]!r}"
                     )
                 try:
-                    llm_response.json_output = json.loads(text)
+                    llm_response.json_output = self._extract_json(text) if fallback else json.loads(text)
                 except (json.JSONDecodeError, TypeError) as e:
                     raise RuntimeError(
                         f"'{self.model}' was asked for structured output but did not "
